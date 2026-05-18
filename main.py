@@ -49,8 +49,9 @@ def predict(rack_id: int, horizon_months: int = 6):
     if not events:
         return {"error": "Pas de données pour ce rack"}
 
-    # ── 2. PRÉPARATION DES ÉVÉNEMENTS ────────────────────────────────────────
-
+    # ── 2. PRÉPARATION ET NETTOYAGE DES ÉVÉNEMENTS ───────────────────────────
+    #
+    # NETTOYAGE 1 — Conversion des types
     # On convertit la liste d'événements en tableau pandas (comme un tableau Excel)
     df_events = pd.DataFrame(events)
 
@@ -60,9 +61,26 @@ def predict(rack_id: int, horizon_months: int = 6):
     # On trie les événements du plus ancien au plus récent
     df_events = df_events.sort_values("date")
 
-    # Si plusieurs événements ont la même date, on les décale dans le temps
-    # (Prophet ne supporte pas les doublons de dates)
-    df_events = _etaler_dates_groupees(df_events)
+    # ── NETTOYAGE 2 — Fusion des événements du même jour ─────────────────────
+    #
+    # Problème : Prophet modélise une fonction date → valeur.
+    # Une fonction ne peut pas retourner deux valeurs différentes pour la même date.
+    # Si deux serveurs sont installés le même jour, on a deux lignes avec la même date
+    # ce qui ferait planter Prophet.
+    #
+    # Exemple AVANT nettoyage :
+    #   15/01 → +2U
+    #   15/01 → +3U   ← doublon de date, Prophet plante
+    #   15/01 → +1U
+    #
+    # Exemple APRÈS nettoyage (groupby sum) :
+    #   15/01 → +6U   ← un seul événement, mathématiquement exact, Prophet est content
+    #
+    # Pourquoi groupby sum et pas autre chose ?
+    # On additionne les deltaU du même jour car ils représentent tous des variations
+    # d'occupation réelles qui se sont produites ce jour-là. La somme donne le delta
+    # total exact de la journée, sans inventer de dates artificielles.
+    df_events = df_events.groupby("date", as_index=False)["deltaU"].sum()
 
     # On calcule l'occupation cumulée au fil du temps
     # Ex : +2U, +3U, -1U  →  2, 5, 4  (cumsum = somme cumulative)
@@ -87,14 +105,35 @@ def predict(rack_id: int, horizon_months: int = 6):
         on="ds", how="left"
     )
 
-    # ffill() = "forward fill" : on remplit les jours vides avec la dernière valeur connue
-    # fillna(0) : les jours avant tout événement valent 0
+    # ── NETTOYAGE 3 — Remplissage des jours sans événement ───────────────────
+    #
+    # Problème : on n'a des événements que quand quelque chose change dans le rack.
+    # Les jours sans installation ni retrait de serveur n'ont aucune ligne → NaN.
+    # Prophet a besoin d'une valeur pour chaque point de la série.
+    #
+    # Exemple AVANT :
+    #   01/01 → 40%
+    #   02/01 → NaN   ← aucun événement ce jour
+    #   03/01 → NaN   ← aucun événement ce jour
+    #   04/01 → 55%   ← nouveau serveur installé
+    #
+    # Exemple APRÈS (ffill = forward fill) :
+    #   01/01 → 40%
+    #   02/01 → 40%   ← on répète la dernière valeur connue
+    #   03/01 → 40%   ← on répète la dernière valeur connue
+    #   04/01 → 55%
+    #
+    # fillna(0) : les jours avant le tout premier événement valent 0
+    # (le rack était vide au départ)
     df_daily["uCumul"] = df_daily["uCumul"].ffill().fillna(0)
 
-    # On calcule le taux d'occupation en pourcentage
-    # (occupation cumulée / capacité totale) × 100
-    # .clip(0, 100) : on bloque entre 0% et 100% (pas de valeurs impossibles)
-    # .round(1)     : on arrondit à 1 décimale
+    # ── NETTOYAGE 4 — Calcul du taux et blocage entre 0% et 100% ─────────────
+    #
+    # Problème : Prophet peut prédire des valeurs absurdes comme 110% ou -5%
+    # car il ne connaît pas la contrainte physique du rack.
+    #
+    # .clip(0, 100) bloque le taux entre 0% (rack vide) et 100% (rack plein)
+    # .round(1)     arrondit à 1 décimale pour alléger les données
     df_daily["y"] = (df_daily["uCumul"] / nombreU * 100).clip(0, 100).round(1)
 
     # ── 4. AGRÉGATION PAR MOIS ───────────────────────────────────────────────
@@ -115,8 +154,16 @@ def predict(rack_id: int, horizon_months: int = 6):
     # iloc[-1] = dernière ligne du tableau
     taux_actuel = round(float(df_monthly["y"].iloc[-1]), 1)
 
-    # Si le taux n'a presque jamais changé (≤ 2 valeurs différentes),
-    # Prophet ne peut pas faire une vraie prédiction → on répète le taux actuel
+    # ── NETTOYAGE 5 — Détection d'une série trop plate pour Prophet ──────────
+    #
+    # Problème : si un rack n'a quasiment pas bougé depuis sa création,
+    # la série ressemble à :  0%, 0%, 0%, 40%, 40%, 40%
+    # Prophet n'a aucune tendance à analyser et va inventer une prédiction
+    # aléatoire et non fiable.
+    #
+    # On détecte ce cas quand il y a ≤ 2 valeurs uniques dans l'historique mensuel.
+    # Dans ce cas on ne lance pas Prophet — on retourne simplement le taux actuel
+    # comme prédiction, avec un avertissement clair pour le frontend.
     if valeurs_uniques <= 2:
 
         # On formate l'historique réel en liste de dictionnaires
@@ -162,9 +209,10 @@ def predict(rack_id: int, horizon_months: int = 6):
     # On configure le modèle Prophet
     model = Prophet(
         weekly_seasonality=False,     # Pas besoin d'analyser par jour de semaine (données mensuelles)
-        yearly_seasonality=False,      # On cherche des tendances annuelles (saisonnalité)
+        yearly_seasonality=False,     # On cherche des tendances annuelles (saisonnalité)
         changepoint_prior_scale=0.05  # Faible valeur = Prophet suit doucement les changements
                                       # (moins sensible aux pics ou anomalies)
+                                      # Prophet est prudent, il ne change pas de tendance pour un simple pic
     )
 
     # On entraîne Prophet sur nos données historiques mensuelles
@@ -190,7 +238,7 @@ def predict(rack_id: int, horizon_months: int = 6):
     # On formate les prédictions futures
     # forecast.tail(horizon_months) = on prend uniquement les dernières lignes = les mois futurs
     # "yhat" = nom que Prophet donne à sa valeur prédite
-    # np.clip(yhat, 0, 100) = on bloque entre 0% et 100%
+    # np.clip(yhat, 0, 100) = on bloque entre 0% et 100% (même nettoyage que pour l'historique)
     prediction = [
         {
             "date": row["ds"].strftime("%Y-%m"),
@@ -208,37 +256,6 @@ def predict(rack_id: int, horizon_months: int = 6):
         "tauxActuel":    historique[-1]["taux"],        # Taux du dernier mois réel
         "tauxPreditJ30": prediction[-1]["taux"]         # Taux prédit au dernier mois de l'horizon
     }
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# FONCTION UTILITAIRE : étaler les événements qui ont la même date
-# ─────────────────────────────────────────────────────────────────────────────
-
-# Problème : Prophet refuse les doublons de dates
-# Solution : si plusieurs événements ont la même date, on recule les uns de 7 jours en arrière
-# Exemple : 3 événements le 15/01 → ils deviennent le 15/01, 08/01, 01/01
-def _etaler_dates_groupees(df: pd.DataFrame) -> pd.DataFrame:
-    rows = []
-
-    # On parcourt les événements groupés par date
-    for date, groupe in df.groupby("date"):
-        items = groupe.to_dict("records")  # On convertit chaque groupe en liste de dicts
-
-        # Si la date n'a qu'un seul événement, on la garde telle quelle
-        if len(items) == 1:
-            rows.append(items[0])
-
-        # Si plusieurs événements ont la même date, on les décale dans le temps
-        else:
-            for i, item in enumerate(reversed(items)):
-                item = item.copy()  # IMPORTANT : on crée une copie pour ne pas modifier l'original
-                # On recule la date de 7 jours × i
-                # i=0 → date inchangée, i=1 → date - 7 jours, i=2 → date - 14 jours…
-                item["date"] = date - pd.Timedelta(days=7 * i)
-                rows.append(item)
-
-    # On retourne le tableau trié par date avec les index remis à zéro
-    return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
